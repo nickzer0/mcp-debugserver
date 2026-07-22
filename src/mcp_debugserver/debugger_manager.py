@@ -43,7 +43,11 @@ class DebugSession:
     command_responses: Dict[str, List[str]] = field(default_factory=dict)
 
     # Prompt detection
-    prompt_pattern: re.Pattern = field(default_factory=lambda: re.compile(r'^\d+:\d+>\s*$', re.MULTILINE))
+    # Matches debugger prompts:
+    # - "kd>" for kernel debugger (KD)
+    # - "0:000>", "1:234>" etc. for user-mode debugger (CDB)
+    # Allows leading/trailing whitespace to handle output lines that contain both prompt and command output
+    prompt_pattern: re.Pattern = field(default_factory=lambda: re.compile(r'^\s*(kd|\d+:\d+)\s*>\s*$', re.MULTILINE))
 
     # Exception monitoring fields
     monitoring_enabled: bool = False
@@ -535,8 +539,14 @@ class DebuggerManager:
                     # Skip the command echo (first line is usually the command itself)
                     if not seen_command_echo:
                         if command.strip() in line:
-                            seen_command_echo = True
-                            continue
+                            # Only skip if it's a pure command echo:
+                            # - line equals the command exactly, OR
+                            # - line starts with command followed by space (e.g., "bl" or "bl 0")
+                            # This preserves output like "kd> bl 0 e ..." which contains both the command and breakpoint info
+                            stripped = line.strip()
+                            if stripped == command.strip() or stripped.startswith(command.strip() + ' '):
+                                seen_command_echo = True
+                                continue
 
                     # Check for prompt (indicates command finished)
                     if session.prompt_pattern.match(line):
