@@ -42,6 +42,11 @@ class DebugSession:
     current_command_id: Optional[str] = None
     command_responses: Dict[str, List[str]] = field(default_factory=dict)
 
+    # Debugger type tracking
+    # "cdb" - user-mode debugger (CDB.exe or dbgsrv.exe session)
+    # "kd" - kernel debugger (KD.exe with KDNET connection)
+    debugger_type: str = "cdb"
+
     # Prompt detection
     # Matches debugger prompts:
     # - "kd>" for kernel debugger (KD)
@@ -76,16 +81,19 @@ class DebugSession:
 class DebuggerManager:
     """Manages WinDbg/CDB debugger connections and dbgsrv.exe lifecycle."""
 
-    def __init__(self, dbgsrv_path: str = "dbgsrv.exe", cdb_path: str = "cdb.exe"):
+    def __init__(self, dbgsrv_path: str = "dbgsrv.exe", cdb_path: str = "cdb.exe", kd_path: str = "kd.exe"):
         """
         Initialize the debugger manager.
 
         Args:
             dbgsrv_path: Path to dbgsrv.exe (default searches PATH)
-            cdb_path: Path to cdb.exe (default searches PATH)
+            cdb_path: Path to cdb.exe for user-mode debugging (default searches PATH)
+            kd_path: Path to kd.exe for kernel debugging (default searches PATH)
+                KD is used for kernel-mode debugging via KDNET or serial connection
         """
         self.dbgsrv_path = dbgsrv_path
         self.cdb_path = cdb_path
+        self.kd_path = kd_path
         self.sessions: Dict[int, DebugSession] = {}
         self._command_timeout = 30.0
 
@@ -300,27 +308,40 @@ class DebuggerManager:
         if port not in self.sessions:
             return {
                 "status": "error",
-                "message": "No debug session found. Call start_debug_server first."
+                "message": "No debug session found. Call start_debug_server or connect_kdnet first."
             }
 
         session = self.sessions[port]
 
         if not session.client_process or session.client_process.poll() is not None:
+            debugger_name = "KD" if session.debugger_type == "kd" else "CDB"
             return {
                 "status": "error",
-                "message": "Debug session exists but CDB process is not running"
+                "message": f"Debug session exists but {debugger_name} process is not running"
             }
 
-        # Direct attach mode - connection already established during start_debug_server
-        # Just verify the process is still running and return success
-        return {
-            "status": "success",
-            "port": port,
-            "server": server_address,
-            "message": "Already connected (direct attach mode)",
-            "cdb_path": self.cdb_path,
-            "state": session.state.value
-        }
+        # Direct attach mode - connection already established
+        # Branch based on debugger type
+        if session.debugger_type == "kd":
+            return {
+                "status": "success",
+                "port": port,
+                "server": server_address,
+                "message": "Already connected (KD kernel debug mode)",
+                "debugger_path": self.kd_path,
+                "debugger_type": "kd",
+                "state": session.state.value
+            }
+        else:
+            return {
+                "status": "success",
+                "port": port,
+                "server": server_address,
+                "message": "Already connected (direct attach mode)",
+                "debugger_path": self.cdb_path,
+                "debugger_type": "cdb",
+                "state": session.state.value
+            }
 
     async def attach_to_process(self, port: int, pid: Optional[int] = None,
                                process_name: Optional[str] = None) -> Dict[str, Any]:
@@ -1446,6 +1467,146 @@ class DebuggerManager:
             return {
                 "status": "error",
                 "message": f"Failed to toggle hardware breakpoint: {str(e)}"
+            }
+
+    async def connect_kdnet(
+        self,
+        port: int,
+        kdnet_port: int,
+        key: str,
+        session_port: int = 5006
+    ) -> Dict[str, Any]:
+        """
+        Connect to a target machine via KDNET (kernel debugging over network).
+
+        This method establishes a kernel debugging session with a remote Windows system
+        that has KDNET debugging enabled. KDNET allows kernel debugging over TCP/IP
+        network connections, which is commonly used for debugging Hyper-V VMs or
+        physical machines configured for network kernel debugging.
+
+        The difference from connect_debugger:
+        - connect_debugger: Connects to an existing dbgsrv.exe/cdb.exe session
+        - connect_kdnet: Launches kd.exe directly and establishes KDNET connection
+
+        Args:
+            port: Ignored (kept for API compatibility with connect_debugger signature)
+            kdnet_port: TCP port of the target's KDNET debugger (e.g., 49152)
+            key: KDNET connection key for secure authentication
+            session_port: Local session port identifier (default: 5006)
+
+        Returns:
+            Status information about the kernel debug connection including:
+            - status: "success", "already_running", or "error"
+            - port: The session port
+            - kdnet_port: The target KDNET port
+            - pid: Process ID of the kd.exe process
+            - debugger_path: Path to kd.exe
+            - debugger_type: Always "kd"
+        """
+        if session_port in self.sessions and self.sessions[session_port].server_process:
+            if self.sessions[session_port].server_process.poll() is None:
+                return {
+                    "status": "already_running",
+                    "port": session_port,
+                    "message": f"KD session already running on port {session_port}"
+                }
+
+        try:
+            # Build KD command for KDNET connection
+            # kd -k net:port=<port>,key=<key>
+            cmd = [self.kd_path, "-k", f"net:port={kdnet_port},key={key}"]
+
+            # Launch KD directly
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.PIPE,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                text=True,
+                bufsize=1,
+                universal_newlines=True
+            )
+
+            # Give it a moment to start and connect
+            await asyncio.sleep(3)
+
+            # Check if it's still running
+            if process.poll() is not None:
+                stdout = process.stdout.read() if process.stdout else ""
+                error_msg = stdout or "Unknown error"
+                return {
+                    "status": "error",
+                    "message": f"Failed to start KD: {error_msg}"
+                }
+
+            # Create session
+            session = DebugSession(
+                server_process=process,
+                client_process=process,
+                port=session_port,
+                state=DebuggerState.CONNECTED,
+                debugger_type="kd"
+            )
+
+            # Start output reader thread
+            def output_reader_loop():
+                """Continuously read KD output line-by-line and put into queue."""
+                try:
+                    for line in iter(process.stdout.readline, ''):
+                        if not line:
+                            break
+                        line = line.rstrip('\r\n')
+                        session.output_queue.put(line)
+
+                        # Check for exception if monitoring enabled
+                        if session.monitoring_enabled:
+                            self._check_for_exception(session, line)
+
+                except Exception as e:
+                    print(f"[Output Reader] Error: {e}")
+                finally:
+                    session.output_queue.put(None)
+
+            reader_thread = threading.Thread(target=output_reader_loop, daemon=True, name="KD-Output-Reader")
+            reader_thread.start()
+            session.reader_thread = reader_thread
+
+            self.sessions[session_port] = session
+
+            # Wait for initial KD banner and prompt
+            banner_lines = []
+            start_time = time.time()
+
+            while (time.time() - start_time) < 10.0:
+                try:
+                    line = session.output_queue.get(timeout=0.1)
+                    if line is None:
+                        break
+                    banner_lines.append(line)
+                except queue.Empty:
+                    continue
+
+            return {
+                "status": "success",
+                "port": session_port,
+                "kdnet_port": kdnet_port,
+                "pid": process.pid,
+                "message": f"KD connected to KDNET port {kdnet_port}",
+                "debugger_path": self.kd_path,
+                "debugger_type": "kd",
+                "initial_banner": '\n'.join(banner_lines) if banner_lines else ""
+            }
+
+        except FileNotFoundError:
+            return {
+                "status": "error",
+                "message": f"Could not find kd.exe at path: {self.kd_path}"
+            }
+        except Exception as e:
+            return {
+                "status": "error",
+                "message": f"Failed to connect via KDNET: {str(e)}"
             }
 
     async def cleanup(self):

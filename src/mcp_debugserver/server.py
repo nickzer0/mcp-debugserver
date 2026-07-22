@@ -166,6 +166,32 @@ class DebugServer:
                         "required": ["port"]
                     }
                 ),
+                # Kernel debugging - connects directly to KDNET enabled target
+                # Usage: Use this to debug Hyper-V VMs or remote machines with KDNET enabled
+                # Example: bcdedit /debug on /kdnet tcp:50000,50001
+                Tool(
+                    name="connect_kdnet",
+                    description="Connect to target machine via KDNET (kernel debugging over network). Use this to debug Hyper-V VMs or remote Windows systems with KDNET enabled. Sets debugger_type to 'kd'.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "kdnet_port": {
+                                "type": "integer",
+                                "description": "TCP port of the target's KDNET debugger (e.g., 49152)"
+                            },
+                            "key": {
+                                "type": "string",
+                                "description": "KDNET connection key"
+                            },
+                            "session_port": {
+                                "type": "integer",
+                                "description": "Local session port identifier (default: 5006)",
+                                "default": 5006
+                            }
+                        },
+                        "required": ["kdnet_port", "key"]
+                    }
+                ),
                 # Process attachment
                 Tool(
                     name="attach_process",
@@ -984,6 +1010,17 @@ class DebugServer:
 
         elif name == "disconnect_debugger":
             return await self.manager.stop_debug_server(args["port"])
+
+        # Kernel debugging
+        # connect_kdnet launches kd.exe directly with KDNET parameters
+        # Sets debugger_type to "kd" in the session for proper output handling
+        elif name == "connect_kdnet":
+            return await self.manager.connect_kdnet(
+                args.get("port", 5005),
+                args["kdnet_port"],
+                args["key"],
+                args.get("session_port", 5006)
+            )
 
         # Process attachment
         elif name == "attach_process":
